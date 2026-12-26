@@ -86,32 +86,55 @@ if [ "${TYPE}" == "build" ]; then
   fi
 fi
 
-# commit the new release upstream to be included in the boot menus
-if [ "${TYPE}" == "endpoints" ]; then
-  mkdir remote
-  git clone https://github.com/netbootxyz/netboot.xyz.git remote
+# commit a change to the development branch of netboot.xyz, retrying if another build pushed first
+# usage: push_development <file to commit> <commit message> <function that updates the file>
+push_development() {
+  local file="$1" message="$2" update="$3" attempt max_attempts=5
+  git clone -b development https://github.com/netbootxyz/netboot.xyz.git remote
   cd remote
-  git checkout -f development
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    # always start from the latest upstream file so updates from other builds are kept
+    git fetch origin development
+    git checkout -f -B development origin/development
+    "${update}"
+    git add "${file}"
+    if git diff --cached --quiet; then
+      echo "${file} is already up to date"
+    else
+      git commit -m "${message}"
+    fi
+    if git push https://netboot-ci:${CI_TOKEN}@github.com/netbootxyz/netboot.xyz.git development; then
+      git rev-parse HEAD | cut -c1-8 > ../commit.txt
+      return 0
+    fi
+    echo "Push attempt ${attempt} of ${max_attempts} failed"
+    if [ "${attempt}" -lt "${max_attempts}" ]; then
+      sleep $((attempt * 5 + RANDOM % 10))
+    fi
+  done
+  return 1
+}
+
+update_endpoints() {
   cp endpoints.yml ../templateout/
   docker run --rm -i -e RELEASE_TAG="NULL" -v $(pwd)/../templateout:/buildout ghcr.io/netbootxyz/yaml-merge
   cp ../templateout/merged.yml endpoints.yml
-  git add endpoints.yml
-  git commit -m "Version bump for ${GITHUB_ENDPOINT}:${BRANCH} new tag ${ARG}"
-  git push https://netboot-ci:${CI_TOKEN}@github.com/netbootxyz/netboot.xyz.git --all
-  git rev-parse HEAD | cut -c1-8 > ../commit.txt
+}
+
+update_releases() {
+  cp roles/netbootxyz/defaults/main.yml ../templateout/roles/netbootxyz/defaults/main.yml
+  docker run --rm -i -e VERSION="${ARG}" -v $(pwd)/../templateout:/buildout ghcr.io/netbootxyz/yaml-merge:external /buildout/roles/netbootxyz/defaults/main.yml /buildout/releases.template
+  cp ../templateout/merged.yml roles/netbootxyz/defaults/main.yml
+}
+
+# commit the new release upstream to be included in the boot menus
+if [ "${TYPE}" == "endpoints" ]; then
+  push_development endpoints.yml "Version bump for ${GITHUB_ENDPOINT}:${BRANCH} new tag ${ARG}" update_endpoints
 fi
 
 # commit the new external version upstream to be included in the boot menus
 if [ "${TYPE}" == "releases" ]; then
-  mkdir remote
-  git clone https://github.com/netbootxyz/netboot.xyz.git remote
-  cd remote
-  git checkout -f development
-  cp ../templateout/merged.yml roles/netbootxyz/defaults/main.yml
-  git add roles/netbootxyz/defaults/main.yml
-  git commit -m "External Version bump for ${BRANCH} new version string \"${ARG}\" "
-  git push https://netboot-ci:${CI_TOKEN}@github.com/netbootxyz/netboot.xyz.git --all
-  git rev-parse HEAD | cut -c1-8 > ../commit.txt
+  push_development roles/netbootxyz/defaults/main.yml "External Version bump for ${BRANCH} new version string \"${ARG}\" " update_releases
 fi
 
 # send status to discord
